@@ -20,7 +20,7 @@ def ranks(r,pid):
  rows=[]
  for k,p in r['players'].items():
   a=[v for i,v in p['answers'].items() if r['phase'] not in ('question','paused') or i!=r['index']]
-  rows.append({'name':p['name'],'score':sum(v['points'] for v in a),'correct':sum(v['points']>0 for v in a),'me':k==pid,'elapsed':sum(v['elapsed'] for v in a if v['points']>0)})
+  rows.append({'name':p['name'],'score':sum(v['points'] for v in a),'correct':sum(v['points']>0 for v in a),'me':k==pid,'elapsed':sum(v['elapsed'] for v in a if v['points']>0),'avg_time':round(sum(v['elapsed'] for v in a)/len(a),2) if a else None})
  rows.sort(key=lambda v:(-v['score'],-v['correct'],v['elapsed'],v['name'].casefold()))
  for i,v in enumerate(rows): v['rank']=i+1; del v['elapsed']
  return rows
@@ -29,12 +29,21 @@ def state(r,pid):
  advance(r); p=r['players'].get(pid); ph=r['phase']; i=r['index']; rows=ranks(r,pid); me=next((v for v in rows if v['me']),None)
  out={'code':r['code'],'phase':ph,'index':i,'total':len(QUESTIONS),'duration':r['duration'],'remaining':r.get('paused_left',0) if ph=='paused' else max(0,r['deadline']-now()),'round':r.get('round',''),'count':len(r['players']),'answered':sum(i in v['answers'] for v in r['players'].values()),'joined':bool(p),'host':pid==r['host'],'leaderboard':rows if ph not in ('question','paused') else [],'me':me}
  if ph=='lobby': out['names']=[v['name'] for v in r['players'].values()]
- if out['host'] and ph in ('question','paused'): out['statuses']=[{'name':v['name'],'answered':i in v['answers']} for v in r['players'].values()]
+ if out['host'] and ph in ('question','paused'): out['statuses']=[{'name':v['name'],'answered':i in v['answers'],'time':round(v['answers'][i]['elapsed'],2) if i in v['answers'] else None} for v in r['players'].values()]
  if ph in ('question','paused','reveal'):
-  q,opts,c,n=QUESTIONS[i]; a=p['answers'].get(i,{}) if p else {}; out.update(question=q,options=opts,selected=a.get('choice'))
-  if ph=='reveal': out.update(correct=c,note=n,earned=a.get('points',0),distribution=[sum(v['answers'].get(i,{}).get('choice')==j for v in r['players'].values()) for j in range(4)])
+  q,opts,c,n=QUESTIONS[i]; a=p['answers'].get(i,{}) if p else {}; out.update(question=q,options=opts,selected=a.get('choice'),response_time=round(a['elapsed'],2) if 'elapsed' in a else None)
+  if ph=='reveal':
+   out.update(correct=c,note=n,earned=a.get('points',0),distribution=[sum(v['answers'].get(i,{}).get('choice')==j for v in r['players'].values()) for j in range(4)])
+   speed=[]
+   for k,v in r['players'].items():
+    ans=v['answers'].get(i)
+    speed.append({'name':v['name'],'me':k==pid,'time':ans['elapsed'] if ans else None,'correct':ans['choice']==c if ans else False})
+   speed.sort(key=lambda x:(x['time'] is None,x['time'] if x['time'] is not None else 0,x['name'].casefold()))
+   for x in speed:
+    if x['time'] is not None: x['time']=round(x['time'],2)
+   out['speed']=speed
  if ph=='finished' and p:
-  out['facts']=FACTS; out['review']=[{'question':q,'options':o,'correct':c,'note':n,'selected':p['answers'].get(j,{}).get('choice'),'points':p['answers'].get(j,{}).get('points',0)} for j,(q,o,c,n) in enumerate(QUESTIONS)]
+  out['facts']=FACTS; out['review']=[{'question':q,'options':o,'correct':c,'note':n,'selected':p['answers'].get(j,{}).get('choice'),'points':p['answers'].get(j,{}).get('points',0),'time':round(p['answers'][j]['elapsed'],2) if j in p['answers'] else None} for j,(q,o,c,n) in enumerate(QUESTIONS)]
  return out
 class Handler(BaseHTTPRequestHandler):
  def log_message(self,*a): pass
@@ -127,7 +136,7 @@ class Handler(BaseHTTPRequestHandler):
     if r['phase']!='question' or d.get('index')!=i or d.get('round')!=r.get('round'): return self.err('Question closed.')
     if i in p['answers']: return self.err('Answer already submitted.')
     if type(c)!=int or not 0<=c<4: return self.err('Invalid answer.')
-    elapsed=max(0,t-r['started']); points=500+round(500*max(0,min(1,(r['deadline']-t)/r['duration']))) if c==QUESTIONS[i][2] else 0
+    elapsed=max(0,min(r['duration'],t-r['started'])); points=500+round(500*max(0,min(1,(r['deadline']-t)/r['duration']))) if c==QUESTIONS[i][2] else 0
     p['answers'][i]={'choice':c,'points':points,'elapsed':elapsed}
     if all(i in v['answers'] for v in r['players'].values()): r.update(phase='reveal',deadline=0)
     return self.send(200,state(r,pid))
