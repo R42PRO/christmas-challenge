@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: r42pro-christmas-challenge
+    runtime: python
+    plan: free
+    region: frankfurt
+    buildCommand: pip install -r requirements.txt
+    startCommand: python server.py
+    healthCheckPath: /health
