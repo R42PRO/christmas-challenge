@@ -12,20 +12,14 @@ REVEAL=6; RANK=5; TTL=8*3600
 def now(): return time.time()
 def token(): return secrets.token_urlsafe(24)
 def player(name): return {'name':name,'answers':{}}
-def start_question(r,i,t): r.update(phase='question',index=i,deadline=t+r['duration'],started=t)
+def start_question(r,i,t): r.update(phase='question',index=i,deadline=t+r['duration'],started=t,round=token())
 def advance(r,t=None):
  t=now() if t is None else t
- while r['phase'] not in ('lobby','finished') and t>=r['deadline']:
-  d=r['deadline']; ph=r['phase']
-  if ph=='question': r.update(phase='reveal',deadline=d+REVEAL)
-  elif ph=='reveal':
-   if r['index']==len(QUESTIONS)-1: r.update(phase='finished',deadline=0)
-   else: r.update(phase='rank',deadline=d+RANK)
-  else: start_question(r,r['index']+1,d)
+ if r['phase']=='question' and t>=r['deadline']: r.update(phase='reveal',deadline=0)
 def ranks(r,pid):
  rows=[]
  for k,p in r['players'].items():
-  a=[v for i,v in p['answers'].items() if r['phase']!='question' or i!=r['index']]
+  a=[v for i,v in p['answers'].items() if r['phase'] not in ('question','paused') or i!=r['index']]
   rows.append({'name':p['name'],'score':sum(v['points'] for v in a),'correct':sum(v['points']>0 for v in a),'me':k==pid,'elapsed':sum(v['elapsed'] for v in a if v['points']>0)})
  rows.sort(key=lambda v:(-v['score'],-v['correct'],v['elapsed'],v['name'].casefold()))
  for i,v in enumerate(rows): v['rank']=i+1; del v['elapsed']
@@ -33,10 +27,10 @@ def ranks(r,pid):
 
 def state(r,pid):
  advance(r); p=r['players'].get(pid); ph=r['phase']; i=r['index']; rows=ranks(r,pid); me=next((v for v in rows if v['me']),None)
- out={'code':r['code'],'phase':ph,'index':i,'total':len(QUESTIONS),'duration':r['duration'],'remaining':max(0,r['deadline']-now()),'count':len(r['players']),'answered':sum(i in v['answers'] for v in r['players'].values()),'joined':bool(p),'host':pid==r['host'],'leaderboard':rows if ph!='question' else [],'me':me}
+ out={'code':r['code'],'phase':ph,'index':i,'total':len(QUESTIONS),'duration':r['duration'],'remaining':r.get('paused_left',0) if ph=='paused' else max(0,r['deadline']-now()),'round':r.get('round',''),'count':len(r['players']),'answered':sum(i in v['answers'] for v in r['players'].values()),'joined':bool(p),'host':pid==r['host'],'leaderboard':rows if ph not in ('question','paused') else [],'me':me}
  if ph=='lobby': out['names']=[v['name'] for v in r['players'].values()]
- if out['host'] and ph=='question': out['statuses']=[{'name':v['name'],'answered':i in v['answers']} for v in r['players'].values()]
- if ph in ('question','reveal'):
+ if out['host'] and ph in ('question','paused'): out['statuses']=[{'name':v['name'],'answered':i in v['answers']} for v in r['players'].values()]
+ if ph in ('question','paused','reveal'):
   q,opts,c,n=QUESTIONS[i]; a=p['answers'].get(i,{}) if p else {}; out.update(question=q,options=opts,selected=a.get('choice'))
   if ph=='reveal': out.update(correct=c,note=n,earned=a.get('points',0),distribution=[sum(v['answers'].get(i,{}).get('choice')==j for v in r['players'].values()) for j in range(4)])
  if ph=='finished' and p:
@@ -104,14 +98,38 @@ class Handler(BaseHTTPRequestHandler):
     dur=d.get('duration',20)
     if type(dur)!=int or dur not in (10,15,20,30,45,60): return self.err('Invalid timer.')
     r['duration']=dur; start_question(r,0,t); return self.send(200,state(r,pid))
+   if path in ('/api/next','/api/pause','/api/resume','/api/reveal','/api/stop','/api/restart'):
+    if pid!=r['host']: return self.err('Only the host can control the game.',403)
+    ph=r['phase']
+    if d.get('round','')!=r.get('round',''): return self.err('Round changed. Try again.')
+    if path=='/api/next':
+     if ph!='reveal': return self.err('Wait for the current answer reveal.')
+     if r['index']==len(QUESTIONS)-1: r.update(phase='finished',deadline=0)
+     else: start_question(r,r['index']+1,t)
+    elif path=='/api/pause':
+     if ph!='question': return self.err('No active question to pause.')
+     r.update(phase='paused',paused_left=max(0,r['deadline']-t),deadline=0)
+    elif path=='/api/resume':
+     if ph!='paused': return self.err('Game is not paused.')
+     left=r['paused_left']; r.update(phase='question',deadline=t+left,started=t-(r['duration']-left))
+    elif path=='/api/reveal':
+     if ph not in ('question','paused'): return self.err('No active question.')
+     r.update(phase='reveal',deadline=0)
+    elif path=='/api/stop':
+     if ph not in ('question','paused','reveal'): return self.err('No active game to stop.')
+     r.update(phase='stopped',deadline=0)
+    else:
+     for v in r['players'].values(): v['answers'].clear()
+     r.update(phase='lobby',index=-1,deadline=0,round='',paused_left=0,created=t)
+    return self.send(200,state(r,pid))
    if path=='/api/answer':
     i=r['index']; c=d.get('choice')
-    if r['phase']!='question' or d.get('index')!=i: return self.err('Question closed.')
+    if r['phase']!='question' or d.get('index')!=i or d.get('round')!=r.get('round'): return self.err('Question closed.')
     if i in p['answers']: return self.err('Answer already submitted.')
     if type(c)!=int or not 0<=c<4: return self.err('Invalid answer.')
     elapsed=max(0,t-r['started']); points=500+round(500*max(0,min(1,(r['deadline']-t)/r['duration']))) if c==QUESTIONS[i][2] else 0
     p['answers'][i]={'choice':c,'points':points,'elapsed':elapsed}
-    if all(i in v['answers'] for v in r['players'].values()): r.update(phase='reveal',deadline=t+REVEAL)
+    if all(i in v['answers'] for v in r['players'].values()): r.update(phase='reveal',deadline=0)
     return self.send(200,state(r,pid))
    return self.err('Not found',404)
 if __name__=='__main__':
